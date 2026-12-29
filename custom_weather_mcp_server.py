@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 import requests
@@ -17,6 +19,8 @@ OPENWEATHER_API_KEY = os.getenv(
 )
 
 REQUEST_TIMEOUT_SECONDS = 20
+CACHE_TTL_SECONDS = int(os.getenv("WEATHER_CACHE_TTL_SECONDS", "300"))
+_WEATHER_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
 def _get_api_key() -> str:
@@ -65,36 +69,67 @@ def _request_json(
         ) from exc
 
 
+def _validate_city(city: str) -> str:
+    cleaned = (city or "").strip()
+    if not cleaned:
+        raise ValueError("city cannot be empty")
+    if len(cleaned) > 100:
+        raise ValueError("city name is too long (max 100 characters)")
+    return cleaned
+
+
+def _get_cached(kind: str, city: str) -> dict[str, Any] | None:
+    key = (kind, city.lower())
+    entry = _WEATHER_CACHE.get(key)
+    if entry and (time.monotonic() - entry[0]) < CACHE_TTL_SECONDS:
+        return entry[1]
+    return None
+
+
+def _set_cached(kind: str, city: str, payload: dict[str, Any]) -> None:
+    _WEATHER_CACHE[(kind, city.lower())] = (time.monotonic(), payload)
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 @mcp.tool()
 def get_current_weather(
     city: str,
 ) -> dict[str, Any]:
     """Return the current weather for a city."""
 
-    city = city.strip()
-
-    if not city:
-        raise ValueError(
-            "city cannot be empty"
-        )
+    cleaned_city = _validate_city(city)
+    cached = _get_cached("current", cleaned_city)
+    if cached is not None:
+        return cached
 
     data = _request_json(
         "https://api.openweathermap.org/data/2.5/weather",
         {
-            "q": city,
+            "q": cleaned_city,
             "appid": _get_api_key(),
             "units": "metric",
         },
     )
 
-    return {
-        "city": data["name"],
+    if "main" not in data or not data.get("weather"):
+        raise RuntimeError("OpenWeather returned an incomplete current weather response.")
+
+    result = {
+        "city": data.get("name", cleaned_city),
         "temperature_c": data["main"]["temp"],
         "feels_like_c": data["main"]["feels_like"],
         "humidity": data["main"]["humidity"],
         "condition": data["weather"][0]["description"],
-        "wind_speed": data["wind"]["speed"],
+        "wind_speed_mps": data.get("wind", {}).get("speed"),
+        "wind_speed": data.get("wind", {}).get("speed"),
+        "units": "metric",
+        "timestamp": _utc_timestamp(),
     }
+    _set_cached("current", cleaned_city, result)
+    return result
 
 
 @mcp.tool()
@@ -106,21 +141,23 @@ def get_forecast(
     forecast entries for a city.
     """
 
-    city = city.strip()
-
-    if not city:
-        raise ValueError(
-            "city cannot be empty"
-        )
+    cleaned_city = _validate_city(city)
+    cached = _get_cached("forecast", cleaned_city)
+    if cached is not None:
+        return cached
 
     data = _request_json(
         "https://api.openweathermap.org/data/2.5/forecast",
         {
-            "q": city,
+            "q": cleaned_city,
             "appid": _get_api_key(),
             "units": "metric",
         },
     )
+
+    entries = data.get("list")
+    if not isinstance(entries, list):
+        raise RuntimeError("OpenWeather returned an incomplete forecast response.")
 
     forecast = [
         {
@@ -128,19 +165,24 @@ def get_forecast(
             "temperature_c": item["main"]["temp"],
             "condition": item["weather"][0]["description"],
         }
-        for item in data.get("list", [])[:5]
+        for item in entries[:5]
+        if "main" in item and item.get("weather")
     ]
 
-    return {
+    result = {
         "city": data.get(
             "city",
             {},
         ).get(
             "name",
-            city,
+            cleaned_city,
         ),
         "forecast": forecast,
+        "units": "metric",
+        "timestamp": _utc_timestamp(),
     }
+    _set_cached("forecast", cleaned_city, result)
+    return result
 
 
 if __name__ == "__main__":

@@ -1,3 +1,6 @@
+import asyncio
+import json
+import logging
 import os
 import shutil
 import sys
@@ -8,6 +11,8 @@ import certifi
 from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_mcp_adapters.client import MultiServerMCPClient
+
+logger = logging.getLogger(__name__)
 
 
 # =========================================================
@@ -33,6 +38,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 WEATHER_SERVER_PATH = BASE_DIR / "custom_weather_mcp_server.py"
 UVX_COMMAND = shutil.which("uvx") or "uvx"
+MCP_TIMEOUT_SECONDS = float(os.getenv("MCP_TIMEOUT_SECONDS", "25"))
+MCP_MAX_RETRIES = int(os.getenv("MCP_MAX_RETRIES", "2"))
 
 
 def _require_env(name: str, value: str | None) -> str:
@@ -61,12 +68,14 @@ def _subprocess_env(**updates: str | None) -> dict[str, str]:
     return env
 
 
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
 # =========================================================
 # LLM
 # =========================================================
 
 llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
+    model=GROQ_MODEL,
     api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
 )
 
@@ -228,20 +237,87 @@ async def get_all_tools() -> None:
             )
 
 
+async def _call_with_retry(
+    server_name: str,
+    tool_name: str,
+    tool_args: dict[str, Any] | None = None,
+) -> Any:
+    """Invoke an MCP tool with timeout and exponential-backoff retries."""
+    last_exc: Exception | None = None
+
+    for attempt in range(MCP_MAX_RETRIES + 1):
+        try:
+            tool = await asyncio.wait_for(
+                _get_server_tool(server_name, tool_name),
+                timeout=MCP_TIMEOUT_SECONDS,
+            )
+            return await asyncio.wait_for(
+                tool.ainvoke(tool_args or {}),
+                timeout=MCP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "MCP call failed (server=%s tool=%s attempt=%d/%d): %s",
+                server_name,
+                tool_name,
+                attempt + 1,
+                MCP_MAX_RETRIES + 1,
+                type(exc).__name__,
+            )
+            if attempt < MCP_MAX_RETRIES:
+                await asyncio.sleep(0.5 * (2**attempt))
+
+    raise RuntimeError(
+        f"MCP tool '{tool_name}' on server '{server_name}' failed after "
+        f"{MCP_MAX_RETRIES + 1} attempts: {type(last_exc).__name__}: {last_exc}"
+    ) from last_exc
+
+
 # =========================================================
 # Tavily MCP
 # =========================================================
 
+def parse_tavily_results(raw: Any) -> list[dict[str, str]]:
+    """Extract validated hotel/travel search entries and http(s) URLs from Tavily output."""
+    items: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        items = [item for item in raw if isinstance(item, dict)]
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("results"), list):
+            items = [item for item in raw["results"] if isinstance(item, dict)]
+        else:
+            items = [raw]
+    elif isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+            return parse_tavily_results(decoded)
+        except json.JSONDecodeError:
+            return []
+
+    validated: list[dict[str, str]] = []
+    for item in items:
+        url = str(item.get("url", "")).strip()
+        if url and not (url.startswith("http://") or url.startswith("https://")):
+            url = ""
+        title = str(item.get("title", "")).strip()
+        content = str(item.get("content", "") or item.get("snippet", "")).strip()
+        if title or content:
+            validated.append(
+                {
+                    "title": title or "Hotel Recommendation",
+                    "url": url,
+                    "content": content[:500],
+                }
+            )
+    return validated
+
+
 async def tavily_mcp_search(query: str):
-    search_tool = await _get_server_tool(
+    return await _call_with_retry(
         "tavily",
         "tavily_search",
-    )
-
-    return await search_tool.ainvoke(
-        {
-            "query": query,
-        }
+        {"query": query},
     )
 
 
@@ -253,13 +329,10 @@ async def aviation_mcp_call(
     tool_name: str,
     tool_args: dict[str, Any] | None = None,
 ):
-    aviation_tool = await _get_server_tool(
+    return await _call_with_retry(
         "aviationstack",
         tool_name,
-    )
-
-    return await aviation_tool.ainvoke(
-        tool_args or {}
+        tool_args or {},
     )
 
 
@@ -268,28 +341,18 @@ async def aviation_mcp_call(
 # =========================================================
 
 async def weather_mcp_search(city: str):
-    weather_tool = await _get_server_tool(
+    return await _call_with_retry(
         "weather",
         "get_current_weather",
-    )
-
-    return await weather_tool.ainvoke(
-        {
-            "city": city,
-        }
+        {"city": city},
     )
 
 
 async def forecast_mcp_search(city: str):
-    forecast_tool = await _get_server_tool(
+    return await _call_with_retry(
         "weather",
         "get_forecast",
-    )
-
-    return await forecast_tool.ainvoke(
-        {
-            "city": city,
-        }
+        {"city": city},
     )
 
 

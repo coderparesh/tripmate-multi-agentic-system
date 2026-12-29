@@ -33,9 +33,14 @@
             Example: Plan a complete 7 days Japan trip from Bangladesh under 2 lakhs.
           </p>
         </div>
-        <div class="status-pill">
-          <span class="status-dot"></span>
-          Online
+        <div class="header-actions">
+          <button type="button" id="newChatBtn" class="secondary-btn" onclick="startNewConversation()">
+            + New Trip
+          </button>
+          <div class="status-pill">
+            <span class="status-dot"></span>
+            Online
+          </div>
         </div>
       </div>
 
@@ -76,6 +81,17 @@
       </div>
       <p id="supervisorReasoning" class="supervisor-reasoning"></p>
       <div id="agentChips" class="agent-chips"></div>
+      <div id="agentDetails" class="agent-details hidden"></div>
+    </section>
+
+    <section id="historySection" class="history-section">
+      <div class="history-header">
+        <span class="eyebrow">Recent Sessions</span>
+        <button type="button" class="secondary-btn small-btn" onclick="loadHistory()">Refresh</button>
+      </div>
+      <div id="historyList" class="history-list">
+        <p class="muted-text">No recent sessions yet.</p>
+      </div>
     </section>
 
     <section id="resultSection" class="result-section hidden">
@@ -100,10 +116,15 @@
       <div class="approval-icon">👤</div>
       <div class="approval-content">
         <span class="eyebrow">Human-in-the-Loop</span>
-        <h2>Review the draft itinerary</h2>
+        <div class="approval-title-row">
+          <h2>Review the draft itinerary</h2>
+          <span id="revisionBadge" class="revision-badge">Revision 0 / 3</span>
+        </div>
         <p id="approvalRequest">
           Approve the draft or provide feedback before the final plan is generated.
         </p>
+
+        <div id="revisionHistory" class="revision-history hidden"></div>
 
         <textarea
           id="approvalFeedback"
@@ -130,6 +151,7 @@
   </footer>
 
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
   <script src="/static/script.js"></script>
 </body>

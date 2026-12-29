@@ -1,87 +1,42 @@
-# Multi-Agent-System-using-LangGraph-MCP-Supervisor-Guardrails-HITL
+# TripMate AI — Multi-Agent Travel Planner (LangGraph + MCP + Supervisor + Guardrails + HITL)
 
-A demo multi-agent system that uses LangGraph and MCP to implement a travel-planning assistant with a Supervisor, input Guardrails, and Human-In-The-Loop (HITL) approval flows. The project includes a FastAPI frontend, example MCP server, and client helpers to demonstrate how agents, supervisors, and guardrails can be composed into a safe, reviewable planning pipeline.
+TripMate AI is a modular multi-agent travel-planning application built with **LangGraph**, **LangChain**, **Groq**, **Model Context Protocol (MCP)**, **FastAPI**, and **PostgreSQL**. It combines an input guardrail, a Pydantic-validated Supervisor router, parallel specialist execution, Human-in-the-Loop (HITL) draft review and revision loops, and optional LangSmith observability.
 
-Key ideas:
-- Multi-agent coordination using LangGraph and MCP
-- Supervisor agent to manage complex workflows
-- Input guardrails to validate user requests
-- Human-in-the-loop approval for generated plans
+## Key Features
+- **Input Guardrail (`guardrails/input_guardrail.py`)**: Dedicated LangGraph node that blocks unrelated or unsafe requests and fails closed on validation errors.
+- **Supervisor Agent (`agents/supervisor.py`)**: Extracts structured `TripConstraints` and selects only needed specialist agents via `SupervisorDecision` Pydantic validation.
+- **Parallel Specialist Execution (`graph/routing.py`, `graph/nodes.py`)**: Fans out `flight_agent`, `hotel_agent`, and `weather_agent` concurrently via LangGraph `Send` API, then aggregates results before `budget_agent` and `itinerary_agent`.
+- **Human-in-the-Loop Revision Workflow (`backend.py`)**: Supports `interrupt()` / `Command(resume=...)` with PostgreSQL checkpointing, feedback-driven draft regeneration, revision history, and configurable `MAX_REVISIONS`.
+- **MCP Integrations (`mcp_client.py`, `custom_weather_mcp_server.py`)**: Tavily Search (`streamable_http`), AviationStack (`stdio`), and a custom OpenWeather FastMCP server (`stdio`) with timeouts, retries, and TTL caching.
+- **FastAPI + Web UI (`app.py`, `templates/index.html`, `static/`)**: Non-blocking endpoints, lifespan-managed PostgreSQL connection pool, sanitized Markdown rendering, per-agent status chips, revision counter, and session history.
 
-Contents
-- `app.py`: FastAPI web frontend and API endpoints
-- `backend.py`: core agent orchestration / travel-planner logic
-- `mcp_client.py`: client helpers to interact with the MCP server
-- `custom_weather_mcp_server.py`: example MCP server for weather checks
-- `templates/`, `static/`: frontend UI assets (HTML, JS, CSS)
-
-Features
-- Interactive web UI for sending travel planning prompts
-- Endpoint for drafting travel plans and separate approval endpoint
-- Example MCP server demonstrating domain adapters (weather, checkpoints)
-
-Prerequisites
-- Python 3.10+ (recommended)
-- Git (to clone the repo)
-- A virtual environment tool (venv) or similar
-
-Quick start (Windows)
-
-1. Create and activate a virtual environment
+## Quick Start (Windows PowerShell)
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\Activate.ps1    # PowerShell
-```
-
-2. Install dependencies
-
-```powershell
+.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
-
-3. Run the FastAPI app (development)
-
-```powershell
-# option A (run module)
-python app.py
-
-# option B (uvicorn)
+Copy-Item .env.example .env
+# Fill in GROQ_API_KEY, DATABASE_URL, TAVILY_API_KEY, AVIATION_STACK_API_KEY, OPENWEATHER_API_KEY
 uvicorn app:app --reload --host 127.0.0.1 --port 8000
 ```
 
-4. Open the web UI
+Visit `http://127.0.0.1:8000`.
 
-Visit http://127.0.0.1:8000 in your browser to use the TripMate frontend.
-
-Running the MCP server (example)
-- The repository includes `custom_weather_mcp_server.py` as an example MCP server. Run it in a separate terminal if you want to experiment with custom adapters used by the demo.
+## Running Tests
 
 ```powershell
-# start example MCP server (if needed)
-python custom_weather_mcp_server.py
+.venv\Scripts\python.exe -m pytest -v
 ```
 
-API Endpoints
-- `POST /api/travel` — create or resume a travel planning thread. JSON: `{ "message": "<user prompt>", "thread_id": "optional-thread-id" }`
-- `POST /api/travel/approve` — approve or request revisions for a draft. JSON: `{ "thread_id": "<id>", "approved": true|false, "feedback": "optional" }`
-- `GET /health` — basic health check and features list
+## Documentation
+- [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md)
+- [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md)
+- [MCP_INTEGRATION.md](MCP_INTEGRATION.md)
+- [API_DOCUMENTATION.md](API_DOCUMENTATION.md)
+- [LOCAL_SETUP.md](LOCAL_SETUP.md)
+- [TESTING.md](TESTING.md)
+- Audit & Roadmap: [docs/PROJECT_AUDIT.md](docs/PROJECT_AUDIT.md), [docs/CURRENT_ARCHITECTURE.md](docs/CURRENT_ARCHITECTURE.md), [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 
-Configuration & environment
-- Secrets and API keys are not included in the repo. Use environment variables or a `.env` file for any required keys consumed by `langgraph`, `langchain`, or other adapters.
-
-Development notes
-- The project keeps synchronous convenience wrappers in `backend.py` while running an async FastAPI server — `nest_asyncio` is applied in `app.py` to allow the sync helpers to call async MCP helpers.
-- Tests are not included; to experiment, interact with the web UI or call the API endpoints directly.
-
-Contributing
-- Contributions are welcome. Please open issues or pull requests for bug fixes, documentation improvements, or new adapter examples.
-
-License
-- This repository follows the license in the `LICENSE` file.
-
-Acknowledgements
-- Built as a demonstration of LangGraph + MCP patterns with supervisor and guardrail concepts.
-
-Contact
-- For questions or suggestions, open an issue or contact the repository owner.
+## License
+Preserved under the repository's original `LICENSE`.

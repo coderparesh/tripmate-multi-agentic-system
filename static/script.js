@@ -3,11 +3,33 @@ let latestAnswerMarkdown = "";
 let waitingForApproval = false;
 
 const AGENT_LABELS = {
+  input_guardrail: "🛡️ Guardrail",
+  supervisor: "🧭 Supervisor",
   flight_agent: "✈️ Flight Agent",
   hotel_agent: "🏨 Hotel Agent",
   weather_agent: "🌦️ Weather Agent",
   budget_agent: "💰 Budget Agent",
-  itinerary_agent: "🗓️ Itinerary Agent"
+  itinerary_agent: "🗓️ Itinerary Agent",
+  final_agent: "✅ Final Agent"
+};
+
+const ALL_AGENTS = [
+  "input_guardrail",
+  "supervisor",
+  "flight_agent",
+  "hotel_agent",
+  "weather_agent",
+  "budget_agent",
+  "itinerary_agent",
+  "final_agent"
+];
+
+const STATUS_LABELS = {
+  pending: "Pending",
+  running: "Running",
+  completed: "Completed",
+  failed: "Failed",
+  skipped: "Skipped"
 };
 
 function setPrompt(text) {
@@ -49,10 +71,49 @@ function hideError() {
 
 function renderMarkdown(element, markdown) {
   if (typeof marked !== "undefined") {
-    element.innerHTML = marked.parse(markdown || "");
+    const rawHtml = marked.parse(markdown || "");
+    if (typeof DOMPurify !== "undefined") {
+      element.innerHTML = DOMPurify.sanitize(rawHtml);
+    } else {
+      element.textContent = markdown || "";
+    }
   } else {
-    element.innerText = markdown || "";
+    element.textContent = markdown || "";
   }
+}
+
+function startNewConversation() {
+  hideError();
+  hideApproval();
+  currentThreadId = null;
+  latestAnswerMarkdown = "";
+  localStorage.removeItem("travel_thread_id");
+  document.getElementById("userInput").value = "";
+  document.getElementById("workflowSection").classList.add("hidden");
+  document.getElementById("resultSection").classList.add("hidden");
+  document.getElementById("agentDetails").classList.add("hidden");
+  document.getElementById("agentDetails").innerHTML = "";
+}
+
+function renderPendingWorkflow() {
+  const section = document.getElementById("workflowSection");
+  const reasoning = document.getElementById("supervisorReasoning");
+  const chips = document.getElementById("agentChips");
+  const guardrailBadge = document.getElementById("guardrailBadge");
+
+  reasoning.textContent = "Running guardrail, supervisor, and parallel specialist agents...";
+  guardrailBadge.textContent = "Validating...";
+  guardrailBadge.classList.remove("blocked");
+  chips.innerHTML = "";
+
+  ALL_AGENTS.forEach((agent) => {
+    const chip = document.createElement("span");
+    chip.className = "agent-chip status-running";
+    chip.textContent = `${AGENT_LABELS[agent] || agent}: Running`;
+    chips.appendChild(chip);
+  });
+
+  section.classList.remove("hidden");
 }
 
 function showWorkflow(data) {
@@ -60,14 +121,31 @@ function showWorkflow(data) {
   const reasoning = document.getElementById("supervisorReasoning");
   const chips = document.getElementById("agentChips");
   const guardrailBadge = document.getElementById("guardrailBadge");
+  const detailsContainer = document.getElementById("agentDetails");
 
   reasoning.textContent = data.supervisor_reasoning || "Supervisor routing completed.";
   chips.innerHTML = "";
 
-  (data.selected_agents || []).forEach((agent) => {
+  const statuses = data.agent_execution_status || {};
+  const selected = new Set(data.selected_agents || []);
+
+  ALL_AGENTS.forEach((agent) => {
+    let status = statuses[agent];
+    if (!status) {
+      if (data.guardrail_allowed === false) {
+        status = agent === "input_guardrail" ? "completed" : "skipped";
+      } else if (["input_guardrail", "supervisor"].includes(agent)) {
+        status = "completed";
+      } else if (agent === "final_agent") {
+        status = data.requires_approval ? "pending" : "completed";
+      } else {
+        status = selected.has(agent) ? "pending" : "skipped";
+      }
+    }
+
     const chip = document.createElement("span");
-    chip.className = "agent-chip";
-    chip.textContent = AGENT_LABELS[agent] || agent;
+    chip.className = `agent-chip status-${status}`;
+    chip.textContent = `${AGENT_LABELS[agent] || agent}: ${STATUS_LABELS[status] || status}`;
     chips.appendChild(chip);
   });
 
@@ -77,6 +155,45 @@ function showWorkflow(data) {
   } else {
     guardrailBadge.textContent = "Guardrail passed";
     guardrailBadge.classList.remove("blocked");
+  }
+
+  // Render specialist output summaries safely
+  detailsContainer.innerHTML = "";
+  const outputs = data.agent_outputs || {};
+  const specialistKeys = ["flight_agent", "hotel_agent", "weather_agent", "budget_agent"];
+  let hasDetails = false;
+
+  specialistKeys.forEach((key) => {
+    const out = outputs[key];
+    if (!out) return;
+    hasDetails = true;
+    const card = document.createElement("details");
+    card.className = "agent-detail-card";
+    const summary = document.createElement("summary");
+    const badgeLabel = out.search_status === "live" || out.search_status === "live_search"
+      ? "Live"
+      : "Estimated / Directory";
+    summary.textContent = `${AGENT_LABELS[key] || key} (${badgeLabel})`;
+    card.appendChild(summary);
+
+    const body = document.createElement("div");
+    body.className = "agent-detail-body";
+    const text = out.summary || JSON.stringify(out, null, 2);
+    body.textContent = text;
+    if (out.data_timestamp) {
+      const ts = document.createElement("div");
+      ts.className = "muted-text";
+      ts.textContent = `Timestamp: ${out.data_timestamp} (${out.units || "metric"})`;
+      card.appendChild(ts);
+    }
+    card.appendChild(body);
+    detailsContainer.appendChild(card);
+  });
+
+  if (hasDetails) {
+    detailsContainer.classList.remove("hidden");
+  } else {
+    detailsContainer.classList.add("hidden");
   }
 
   section.classList.remove("hidden");
@@ -105,9 +222,87 @@ function showApproval(data) {
   waitingForApproval = true;
   const section = document.getElementById("approvalSection");
   const approvalRequest = document.getElementById("approvalRequest");
+  const revisionBadge = document.getElementById("revisionBadge");
+  const revisionHistory = document.getElementById("revisionHistory");
+
+  const rev = data.revision_count || 0;
+  const maxRev = data.max_revisions || 3;
+  revisionBadge.textContent = `Revision ${rev} / ${maxRev}`;
+
   approvalRequest.textContent = data.approval_request ||
     "Approve the draft or provide feedback before the final plan is generated.";
+
+  const drafts = data.itinerary_drafts || [];
+  revisionHistory.innerHTML = "";
+  if (drafts.length > 1) {
+    const title = document.createElement("p");
+    title.className = "muted-text";
+    title.textContent = `Previous drafts (${drafts.length - 1}):`;
+    revisionHistory.appendChild(title);
+    drafts.slice(0, -1).forEach((item) => {
+      const entry = document.createElement("div");
+      entry.className = "revision-entry";
+      entry.textContent = `Revision ${item.revision}: ${item.feedback_applied ? "Feedback: " + item.feedback_applied : "Initial draft"}`;
+      revisionHistory.appendChild(entry);
+    });
+    revisionHistory.classList.remove("hidden");
+  } else {
+    revisionHistory.classList.add("hidden");
+  }
+
   section.classList.remove("hidden");
+}
+
+async function loadHistory() {
+  const list = document.getElementById("historyList");
+  if (!list) return;
+  try {
+    const res = await fetch("/api/history");
+    const data = await res.json();
+    const items = data.history || [];
+    list.innerHTML = "";
+    if (!items.length) {
+      const p = document.createElement("p");
+      p.className = "muted-text";
+      p.textContent = "No recent sessions yet.";
+      list.appendChild(p);
+      return;
+    }
+    items.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "history-item";
+      const statusText = item.requires_approval ? "Awaiting Review" : "Completed";
+      btn.textContent = `${(item.user_query || item.thread_id).slice(0, 70)} — [${statusText}]`;
+      btn.onclick = () => loadThread(item.thread_id);
+      list.appendChild(btn);
+    });
+  } catch {
+    // Ignore history fetch errors silently
+  }
+}
+
+async function loadThread(threadId) {
+  hideError();
+  try {
+    const res = await fetch(`/api/travel/${encodeURIComponent(threadId)}`);
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || "Could not load thread.");
+    }
+    currentThreadId = data.thread_id;
+    localStorage.setItem("travel_thread_id", currentThreadId);
+    showWorkflow(data);
+    if (data.requires_approval) {
+      showResult(data.itinerary || data.answer, data.thread_id, true);
+      showApproval(data);
+    } else {
+      hideApproval();
+      showResult(data.answer, data.thread_id, false);
+    }
+  } catch (err) {
+    showError(err.message);
+  }
 }
 
 function hideApproval() {
@@ -133,6 +328,7 @@ async function sendMessage() {
   }
 
   setLoading(true, "draft");
+  renderPendingWorkflow();
 
   try {
     const response = await fetch("/api/travel", {
@@ -164,6 +360,7 @@ async function sendMessage() {
       hideApproval();
       showResult(data.answer, data.thread_id, false);
     }
+    loadHistory();
   } catch (error) {
     showError(error.message);
   } finally {
@@ -210,8 +407,15 @@ async function submitApproval(approved) {
     }
 
     showWorkflow(data);
-    hideApproval();
-    showResult(data.answer, data.thread_id, false);
+    if (data.requires_approval) {
+      document.getElementById("approvalFeedback").value = "";
+      showResult(data.itinerary || data.answer, data.thread_id, true);
+      showApproval(data);
+    } else {
+      hideApproval();
+      showResult(data.answer, data.thread_id, false);
+    }
+    loadHistory();
   } catch (error) {
     showError(error.message);
   } finally {
@@ -296,4 +500,8 @@ document.addEventListener("keydown", function(event) {
   if (event.ctrlKey && event.key === "Enter") {
     sendMessage();
   }
+});
+
+document.addEventListener("DOMContentLoaded", function() {
+  loadHistory();
 });
