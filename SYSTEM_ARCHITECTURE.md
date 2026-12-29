@@ -13,7 +13,7 @@ FastAPI Server (app.py) ── Lifespan ──► PostgreSQL ConnectionPool (dat
 LangGraph Workflow (backend.py + graph/) ◄──► PostgresSaver Checkpointer
    │
    ├──► Guardrail & Supervisor (guardrails/, agents/supervisor.py, models/)
-   ├──► Groq LLM (llama-3.3-70b-versatile)
+   ├──► Groq LLM (openai/gpt-oss-120b, override with GROQ_MODEL)
    ├──► LangSmith Tracing (services/observability.py)
    └──► MCP Client (mcp_client.py)
            ├── Tavily MCP (streamable_http)

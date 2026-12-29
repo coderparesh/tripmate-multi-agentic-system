@@ -116,6 +116,13 @@ function renderPendingWorkflow() {
   section.classList.remove("hidden");
 }
 
+function showFailedWorkflow() {
+  document.getElementById("supervisorReasoning").textContent =
+    "The workflow stopped before a draft was ready.";
+  document.getElementById("guardrailBadge").textContent = "Not completed";
+  document.getElementById("agentChips").innerHTML = "";
+}
+
 function showWorkflow(data) {
   const section = document.getElementById("workflowSection");
   const reasoning = document.getElementById("supervisorReasoning");
@@ -170,9 +177,12 @@ function showWorkflow(data) {
     const card = document.createElement("details");
     card.className = "agent-detail-card";
     const summary = document.createElement("summary");
-    const badgeLabel = out.search_status === "live" || out.search_status === "live_search"
-      ? "Live"
-      : "Estimated / Directory";
+    let badgeLabel = "Estimated / Directory";
+    if (out.search_status === "live" || out.search_status === "live_search") {
+      badgeLabel = "Live";
+    } else if (out.search_status === "unavailable") {
+      badgeLabel = "Unavailable";
+    }
     summary.textContent = `${AGENT_LABELS[key] || key} (${badgeLabel})`;
     card.appendChild(summary);
 
@@ -282,6 +292,22 @@ async function loadHistory() {
   }
 }
 
+async function restoreSession() {
+  // A draft may still be waiting for review from before the page was reloaded.
+  if (!currentThreadId) return;
+  try {
+    const res = await fetch(`/api/travel/${encodeURIComponent(currentThreadId)}`);
+    if (res.ok) {
+      await loadThread(currentThreadId);
+    } else if (res.status === 404) {
+      currentThreadId = null;
+      localStorage.removeItem("travel_thread_id");
+    }
+  } catch {
+    // The server is unreachable; keep the saved thread for the next load.
+  }
+}
+
 async function loadThread(threadId) {
   hideError();
   try {
@@ -362,6 +388,7 @@ async function sendMessage() {
     }
     loadHistory();
   } catch (error) {
+    showFailedWorkflow();
     showError(error.message);
   } finally {
     setLoading(false, "draft");
@@ -504,4 +531,5 @@ document.addEventListener("keydown", function(event) {
 
 document.addEventListener("DOMContentLoaded", function() {
   loadHistory();
+  restoreSession();
 });

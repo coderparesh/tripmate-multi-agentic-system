@@ -1,5 +1,6 @@
 """Supervisor Agent with Pydantic-validated routing and constraint extraction."""
 
+import re
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -38,11 +39,16 @@ User request:
 {query}"""
 
 
+# Whole words only, so "plane" or "tourist visa" do not count as "plan" / "tour".
+_PLANNING_PATTERN = re.compile(
+    r"\b(?:plan(?:s|ning)?|trips?|itinerar(?:y|ies)|vacations?|holidays?|tours?|visit(?:ing)?)\b",
+    re.IGNORECASE,
+)
+
+
 def _is_complete_trip_request(query: str, selected: list[str]) -> bool:
     """Detect whether the user is asking for a full trip plan rather than a single lookup."""
-    lowered = query.lower()
-    planning_keywords = ("plan", "trip", "itinerary", "vacation", "holiday", "tour", "visit")
-    if any(word in lowered for word in planning_keywords):
+    if _PLANNING_PATTERN.search(query):
         return True
     return len(selected) > 1
 

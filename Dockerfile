@@ -16,6 +16,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Provides uvx, which mcp_client.py uses to launch aviationstack-mcp
+RUN pip install --no-cache-dir uv
+
 COPY . .
 
 EXPOSE 8000

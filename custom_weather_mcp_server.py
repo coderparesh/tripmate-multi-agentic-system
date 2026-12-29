@@ -63,10 +63,11 @@ def _request_json(
                 f"{failed_response.text[:500]}"
             )
 
-        raise RuntimeError(
-            f"OpenWeather request failed: "
-            f"{exc}.{details}"
-        ) from exc
+        # requests includes the full URL (with appid) in its error text.
+        message = f"OpenWeather request failed: {exc}.{details}"
+        if OPENWEATHER_API_KEY:
+            message = message.replace(OPENWEATHER_API_KEY, "[REDACTED]")
+        raise RuntimeError(message) from None
 
 
 def _validate_city(city: str) -> str:

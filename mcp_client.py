@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -42,11 +43,66 @@ MCP_TIMEOUT_SECONDS = float(os.getenv("MCP_TIMEOUT_SECONDS", "25"))
 MCP_MAX_RETRIES = int(os.getenv("MCP_MAX_RETRIES", "2"))
 
 
+class MCPPermanentError(RuntimeError):
+    """An MCP failure that retrying cannot fix (bad key, plan limit, unknown city)."""
+
+
+_PERMANENT_ERROR_PATTERN = re.compile(
+    r"\b(?:401|403|404)\b|restricted|unauthori[sz]ed|invalid[ _](?:api|access)[ _]key"
+    r"|cannot be empty|is too long",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Remove API keys from text that may reach clients, checkpoints, logs, or prompts."""
+    for secret in (
+        TAVILY_API_KEY,
+        AVIATION_STACK_API_KEY,
+        OPENWEATHER_API_KEY,
+        GROQ_API_KEY,
+    ):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _decode_json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def unwrap_mcp_result(raw: Any) -> Any:
+    """Convert MCP text content blocks into the JSON value (or text) they carry.
+
+    langchain-mcp-adapters returns ``[{"type": "text", "text": "<json>"}]``
+    rather than the tool's own dict/list.
+    """
+    if isinstance(raw, str):
+        return _decode_json(raw)
+
+    if (
+        isinstance(raw, list)
+        and raw
+        and all(isinstance(block, dict) and block.get("type") == "text" for block in raw)
+    ):
+        decoded = [_decode_json(str(block.get("text", ""))) for block in raw]
+        if len(decoded) == 1:
+            return decoded[0]
+        if all(isinstance(value, str) for value in decoded):
+            return "\n".join(decoded)
+        return decoded
+
+    return raw
+
+
 def _require_env(name: str, value: str | None) -> str:
     """Return an environment value or raise a readable setup error."""
 
     if not value:
-        raise RuntimeError(
+        raise MCPPermanentError(
             f"{name} is missing. "
             f"Add {name}=your_key to the project .env file."
         )
@@ -77,6 +133,7 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 llm = ChatGroq(
     model=GROQ_MODEL,
     api_key=_require_env("GROQ_API_KEY", GROQ_API_KEY),
+    max_retries=5,
 )
 
 
@@ -120,7 +177,10 @@ client = MultiServerMCPClient(
                 OPENWEATHER_API_KEY=OPENWEATHER_API_KEY,
             ),
         },
-    }
+    },
+    # Raise tool errors instead of returning them as ordinary result text;
+    # otherwise failed calls look like live data and are never retried.
+    handle_tool_errors=False,
 )
 
 
@@ -148,7 +208,7 @@ async def _get_server_tool(
         )
 
         if shutil.which("uvx") is None:
-            raise RuntimeError(
+            raise MCPPermanentError(
                 "uvx was not found. Install uv, reopen the terminal, "
                 "activate the travel environment, and run "
                 "`uvx --version`."
@@ -242,7 +302,10 @@ async def _call_with_retry(
     tool_name: str,
     tool_args: dict[str, Any] | None = None,
 ) -> Any:
-    """Invoke an MCP tool with timeout and exponential-backoff retries."""
+    """Invoke an MCP tool with timeout and exponential-backoff retries.
+
+    Returns the decoded tool payload. Permanent failures are not retried.
+    """
     last_exc: Exception | None = None
 
     for attempt in range(MCP_MAX_RETRIES + 1):
@@ -251,11 +314,22 @@ async def _call_with_retry(
                 _get_server_tool(server_name, tool_name),
                 timeout=MCP_TIMEOUT_SECONDS,
             )
-            return await asyncio.wait_for(
-                tool.ainvoke(tool_args or {}),
-                timeout=MCP_TIMEOUT_SECONDS,
+            result = unwrap_mcp_result(
+                await asyncio.wait_for(
+                    tool.ainvoke(tool_args or {}),
+                    timeout=MCP_TIMEOUT_SECONDS,
+                )
             )
+            # aviationstack-mcp reports failures as {"ok": false, "error": ...}
+            if isinstance(result, dict) and result.get("ok") is False:
+                raise RuntimeError(str(result.get("error") or "tool reported failure"))
+            return result
         except Exception as exc:
+            if isinstance(exc, MCPPermanentError) or _PERMANENT_ERROR_PATTERN.search(str(exc)):
+                raise MCPPermanentError(
+                    f"MCP tool '{tool_name}' on server '{server_name}' failed: "
+                    f"{redact_secrets(str(exc))}"
+                ) from None
             last_exc = exc
             logger.warning(
                 "MCP call failed (server=%s tool=%s attempt=%d/%d): %s",
@@ -270,8 +344,9 @@ async def _call_with_retry(
 
     raise RuntimeError(
         f"MCP tool '{tool_name}' on server '{server_name}' failed after "
-        f"{MCP_MAX_RETRIES + 1} attempts: {type(last_exc).__name__}: {last_exc}"
-    ) from last_exc
+        f"{MCP_MAX_RETRIES + 1} attempts: {type(last_exc).__name__}: "
+        f"{redact_secrets(str(last_exc))}"
+    ) from None
 
 
 # =========================================================
@@ -280,6 +355,7 @@ async def _call_with_retry(
 
 def parse_tavily_results(raw: Any) -> list[dict[str, str]]:
     """Extract validated hotel/travel search entries and http(s) URLs from Tavily output."""
+    raw = unwrap_mcp_result(raw)
     items: list[dict[str, Any]] = []
     if isinstance(raw, list):
         items = [item for item in raw if isinstance(item, dict)]
@@ -288,12 +364,6 @@ def parse_tavily_results(raw: Any) -> list[dict[str, str]]:
             items = [item for item in raw["results"] if isinstance(item, dict)]
         else:
             items = [raw]
-    elif isinstance(raw, str):
-        try:
-            decoded = json.loads(raw)
-            return parse_tavily_results(decoded)
-        except json.JSONDecodeError:
-            return []
 
     validated: list[dict[str, str]] = []
     for item in items:

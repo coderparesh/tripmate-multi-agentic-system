@@ -9,7 +9,7 @@ os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 from typing import Any
 import uuid
 import asyncio
-import json
+import logging
 import time
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import Command, interrupt
@@ -25,12 +25,15 @@ from database.checkpoint import (
     check_database_health,
     close_checkpointer,
     get_checkpointer,
+    get_database_url,
     init_checkpointer,
 )
 from services.observability import build_run_config, configure_langsmith
+from services.prompt_budget import clip_to_tokens, fit_sections
 
 configure_langsmith()
 
+logger = logging.getLogger(__name__)
 
 from agents.supervisor import supervisor_node
 from graph.nodes import aggregate_results_node
@@ -61,22 +64,6 @@ from models.agents import (
 from models.travel import AGENT_ORDER, KNOWN_AGENTS, TripConstraints
 
 
-def get_database_url():
-    database_url = os.getenv("DATABASE_URL")
-
-    if not database_url:
-        raise ValueError(
-            "DATABASE_URL is missing. "
-            "Please add your Render PostgreSQL External Database URL to .env"
-        )
-
-    if "sslmode=" not in database_url:
-        separator = "&" if "?" in database_url else "?"
-        database_url = f"{database_url}{separator}sslmode=require"
-
-    return database_url
-
-
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 if not GROQ_API_KEY:
@@ -90,6 +77,8 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 llm = ChatGroq(
     model=GROQ_MODEL,
     api_key=GROQ_API_KEY,
+    # Honours Groq's Retry-After, so per-minute limits delay a run instead of failing it.
+    max_retries=5,
 )
 
 # =========================
@@ -162,14 +151,39 @@ def flight_agent(state: TravelState):
     errors: list[dict[str, str]] = []
     calls_made = 0
 
-    try:
-        airports = asyncio.run(aviation_mcp_call("list_airports", {"limit": 20}))
-        airlines = asyncio.run(aviation_mcp_call("list_airlines", {"limit": 20}))
+    # Directory lookups are optional context: some AviationStack plans refuse them,
+    # and the LLM can still give clearly labelled general guidance without them.
+    directory: dict[str, str] = {}
+    for tool_name in ("list_airports", "list_airlines"):
+        try:
+            directory[tool_name] = str(
+                asyncio.run(aviation_mcp_call(tool_name, {"limit": 20}))
+            )[:3000]
+        except Exception as exc:
+            logger.warning("Flight agent MCP error: %s", exc)
+            errors.append({"agent": "flight_agent", "error": str(exc)})
 
+    unavailable = "Unavailable. Use general knowledge and label it as non-live guidance."
+    if directory:
+        search_status = "live_directory_only"
+        availability = "directory_only_no_live_seats"
+        sources = [f"AviationStack MCP ({', '.join(directory)})"]
+        limitations = [
+            "Airport and airline directory data does not include live seat availability or ticket prices."
+        ]
+    else:
+        search_status = "general_guidance"
+        availability = "not_live_checked"
+        sources = []
+        limitations = [
+            "AviationStack data was unavailable; this is general guidance, not live flight data."
+        ]
+
+    try:
         prompt = FLIGHT_AGENT_PROMPT.format(
             query=query,
-            airport_data=str(airports)[:3000],
-            airline_data=str(airlines)[:3000],
+            airport_data=directory.get("list_airports", unavailable),
+            airline_data=directory.get("list_airlines", unavailable),
         )
 
         response = llm.invoke(
@@ -182,15 +196,13 @@ def flight_agent(state: TravelState):
         calls_made = 1
         status = "completed"
         structured = FlightResult(
-            search_status="live_directory_only",
+            search_status=search_status,
             origin=constraints.get("origin"),
             destination=constraints.get("destination"),
-            flight_availability_status="directory_only_no_live_seats",
+            flight_availability_status=availability,
             price_information="Estimated / live ticket prices unavailable from AviationStack directory tools",
-            sources=["AviationStack MCP (list_airports, list_airlines)"],
-            limitations=[
-                "Airport and airline directory data does not include live seat availability or ticket prices."
-            ],
+            sources=sources,
+            limitations=limitations,
             summary=flight_data,
         ).model_dump()
     except Exception as exc:
@@ -252,7 +264,7 @@ def hotel_agent(state: TravelState):
             hotel_results = "\n".join(lines)
             search_status = "live_search"
         else:
-            hotel_results = str(raw_results)
+            hotel_results = clip_to_tokens(raw_results, 1000)
             search_status = "raw_unparsed"
 
         status = "completed"
@@ -264,10 +276,7 @@ def hotel_agent(state: TravelState):
             summary=hotel_results,
         ).model_dump()
     except Exception as exc:
-        print(
-            f"HOTEL AGENT MCP ERROR: {type(exc).__name__}: {exc}",
-            flush=True,
-        )
+        logger.warning("Hotel agent MCP error: %s", exc)
         hotel_results = (
             "Live hotel search is temporarily unavailable. "
             "Provide general accommodation and neighborhood "
@@ -301,24 +310,13 @@ def weather_agent(state: TravelState):
     calls_made = 0
     errors: list[dict[str, str]] = []
 
-    if not city:
-        city = extract_destination(state["user_query"])
-        calls_made = 1
-
     try:
+        if not city:
+            calls_made = 1
+            city = extract_destination(state["user_query"])
+
         weather_data = asyncio.run(weather_mcp_search(city))
         forecast_data = asyncio.run(forecast_mcp_search(city))
-
-        if isinstance(weather_data, str):
-            try:
-                weather_data = json.loads(weather_data)
-            except json.JSONDecodeError:
-                weather_data = {"raw": weather_data}
-        if isinstance(forecast_data, str):
-            try:
-                forecast_data = json.loads(forecast_data)
-            except json.JSONDecodeError:
-                forecast_data = {"raw": forecast_data}
 
         timestamp = (
             weather_data.get("timestamp", "")
@@ -355,12 +353,9 @@ Forecast:
             summary=weather_results,
         ).model_dump()
     except Exception as exc:
-        print(
-            f"WEATHER AGENT MCP ERROR: {type(exc).__name__}: {exc}",
-            flush=True,
-        )
+        logger.warning("Weather agent MCP error: %s", exc)
         weather_results = (
-            f"Live weather information for {city} "
+            f"Live weather information for {city or 'the destination'} "
             "is temporarily unavailable. Give general "
             "seasonal guidance and advise the traveler "
             "to verify the forecast before departure."
@@ -387,6 +382,9 @@ Forecast:
 # Budget Agent - new specialist
 # =========================
 def budget_agent(state: TravelState):
+    sections = fit_sections(
+        {key: state.get(key) for key in ("flight_results", "hotel_results", "weather_results")}
+    )
     prompt = f"""
 Analyze whether this trip is realistic for the user's budget.
 
@@ -397,13 +395,13 @@ Trip Constraints:
 {state.get('trip_constraints', {})}
 
 Flight Results:
-{state.get('flight_results', '')}
+{sections['flight_results']}
 
 Hotel Results:
-{state.get('hotel_results', '')}
+{sections['hotel_results']}
 
 Weather Results:
-{state.get('weather_results', '')}
+{sections['weather_results']}
 
 Return:
 1. Estimated cost categories
@@ -414,14 +412,37 @@ Return:
 If exact live prices are unavailable, clearly label estimates as approximate.
 """
 
-    response = llm.invoke(
-        [
-            SystemMessage(content="You are a practical travel budget analyst."),
-            HumanMessage(content=prompt),
-        ]
-    )
-
     currency = (state.get("trip_constraints") or {}).get("currency") or "USD"
+    try:
+        response = llm.invoke(
+            [
+                SystemMessage(content="You are a practical travel budget analyst."),
+                HumanMessage(content=prompt),
+            ]
+        )
+    except Exception as exc:
+        # The itinerary is still useful without a budget assessment.
+        logger.warning("Budget agent LLM error: %s", exc)
+        budget_summary = (
+            "Budget assessment is temporarily unavailable. "
+            "Label any cost figures as rough estimates."
+        )
+        return {
+            "budget_results": budget_summary,
+            "agent_execution_status": {"budget_agent": "failed"},
+            "agent_outputs": {
+                "budget_agent": BudgetResult(
+                    currency=currency,
+                    budget_feasibility="Unavailable",
+                    limitations=["The budget assessment could not be generated."],
+                    summary=budget_summary,
+                ).model_dump()
+            },
+            "errors": [{"agent": "budget_agent", "error": str(exc)}],
+            "messages": [AIMessage(content="Budget assessment unavailable.")],
+            "llm_calls": 1,
+        }
+
     budget_summary = str(response.content)
     structured = BudgetResult(
         currency=currency,
@@ -448,11 +469,22 @@ def itinerary_agent(state: TravelState):
     drafts = list(state.get("itinerary_drafts") or [])
     revision_count = state.get("revision_count", 0)
 
+    sections = fit_sections(
+        {
+            "previous_draft": previous_draft if feedback else "",
+            **{
+                key: state.get(key)
+                for key in ("flight_results", "hotel_results", "weather_results", "budget_results")
+            },
+        },
+        priority="previous_draft",
+    )
+
     revision_section = ""
     if feedback and previous_draft:
         revision_section = f"""
 Previous Draft (Revision {revision_count - 1}):
-{previous_draft}
+{sections['previous_draft']}
 
 Human Revision Feedback (MUST be addressed carefully):
 {feedback}
@@ -468,19 +500,20 @@ Trip Constraints:
 {state.get('trip_constraints', {})}
 
 Flight Results:
-{state.get('flight_results', '')}
+{sections['flight_results']}
 
 Hotel Results:
-{state.get('hotel_results', '')}
+{sections['hotel_results']}
 
 Weather Results:
-{state.get('weather_results', '')}
+{sections['weather_results']}
 
 Budget Results:
-{state.get('budget_results', '')}
+{sections['budget_results']}
 {revision_section}
 Make the itinerary practical, budget-aware, and easy to follow.
 Create a clear draft that is ready for human review.
+Keep the draft under about 900 words.
 """
 
     response = llm.invoke(
@@ -576,6 +609,20 @@ The user requested a revision. Apply this feedback carefully:
 {state.get('human_feedback', '') or 'Improve the draft before finalizing it.'}
 """
 
+    sections = fit_sections(
+        {
+            key: state.get(key)
+            for key in (
+                "itinerary",
+                "flight_results",
+                "hotel_results",
+                "weather_results",
+                "budget_results",
+            )
+        },
+        priority="itinerary",
+    )
+
     final_prompt = f"""
 Generate the final travel response for the user.
 
@@ -589,19 +636,19 @@ Supervisor Constraints:
 {state.get('trip_constraints', {})}
 
 Flights:
-{state.get('flight_results', '')}
+{sections['flight_results']}
 
 Hotels:
-{state.get('hotel_results', '')}
+{sections['hotel_results']}
 
 Weather:
-{state.get('weather_results', '')}
+{sections['weather_results']}
 
 Budget Analysis:
-{state.get('budget_results', '')}
+{sections['budget_results']}
 
 Draft Itinerary:
-{state.get('itinerary', '')}
+{sections['itinerary']}
 
 Format the final answer beautifully using these sections:
 1. Trip Summary
@@ -753,8 +800,8 @@ def _record_thread_summary(thread_id: str, serialized: dict[str, Any], user_quer
         if existing["thread_id"] == thread_id:
             if not entry["user_query"]:
                 entry["user_query"] = existing.get("user_query", "")
-            _THREAD_HISTORY[idx] = entry
-            return
+            del _THREAD_HISTORY[idx]
+            break
     _THREAD_HISTORY.insert(0, entry)
     del _THREAD_HISTORY[50:]
 
@@ -831,6 +878,18 @@ def _serialize_result(
     }
 
 
+def _can_resume(snapshot: Any) -> bool:
+    """True when a thread awaits review, or failed in a step that follows a review.
+
+    In the second case the review is already checkpointed, so only the failed
+    step needs to run again.
+    """
+    pending = set(snapshot.next or ())
+    if pending & {"human_approval", "final_agent"}:
+        return True
+    return "itinerary_agent" in pending and snapshot.values.get("revision_count", 0) > 0
+
+
 def get_thread_state(thread_id: str) -> dict[str, Any] | None:
     """Fetch the latest serialized state for an existing thread_id."""
     if not thread_id:
@@ -842,7 +901,7 @@ def get_thread_state(thread_id: str) -> dict[str, Any] | None:
         return None
 
     values = dict(snapshot.values)
-    awaiting = "human_approval" in (snapshot.next or ())
+    awaiting = _can_resume(snapshot)
     serialized = _serialize_result(values, thread_id)
     if awaiting:
         serialized["requires_approval"] = True
@@ -929,20 +988,23 @@ def resume_travel_agent(
     snapshot = tg.get_state({"configurable": {"thread_id": thread_id}})
     if not snapshot or not snapshot.values:
         raise ValueError(f"Thread '{thread_id}' was not found.")
-    if "human_approval" not in (snapshot.next or ()):
+    if not _can_resume(snapshot):
         raise ValueError(
             f"Thread '{thread_id}' is already completed or not awaiting human approval."
         )
 
-    result = tg.invoke(
-        Command(
+    if "human_approval" in snapshot.next:
+        graph_input = Command(
             resume={
                 "approved": approved,
                 "feedback": feedback.strip(),
             }
-        ),
-        config=config,
-    )
+        )
+    else:
+        # The step after the review failed (e.g. a rate limit): rerun just that step.
+        graph_input = None
+
+    result = tg.invoke(graph_input, config=config)
 
     serialized = _serialize_result(result, thread_id)
     _record_thread_summary(thread_id, serialized)

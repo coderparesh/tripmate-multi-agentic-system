@@ -2,13 +2,13 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
-import traceback
 
 import uvicorn
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from groq import APIStatusError
 from pydantic import BaseModel, Field
 
 from backend import (
@@ -73,6 +73,26 @@ class ApprovalRequest(BaseModel):
     feedback: str = ""
 
 
+def _llm_error_response(exc: APIStatusError) -> JSONResponse:
+    """Report Groq limits as retryable without exposing provider details."""
+    logger.error("Groq API error", exc_info=exc)
+    if exc.status_code in (413, 429):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "error": "The AI provider's usage limit was reached. Please wait a minute and try again.",
+            },
+        )
+    return JSONResponse(
+        status_code=502,
+        content={
+            "success": False,
+            "error": "The AI provider could not process the request. Please try again.",
+        },
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
     return templates.TemplateResponse(
@@ -117,6 +137,9 @@ async def travel_planner(request_data: TravelRequest):
                 "error": str(exc),
             },
         )
+
+    except APIStatusError as exc:
+        return _llm_error_response(exc)
 
     except Exception:
         logger.exception("Error in /api/travel")
@@ -164,6 +187,9 @@ async def approve_travel_plan(request_data: ApprovalRequest):
                 "error": str(exc),
             },
         )
+
+    except APIStatusError as exc:
+        return _llm_error_response(exc)
 
     except Exception:
         logger.exception("Error in /api/travel/approve")

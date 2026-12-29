@@ -5,3 +5,13 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Secrets: pass at runtime with --env-file .env
+.env
+
+# Not needed in the image
+.git
+.pytest_cache
+__pycache__/
+tests/
+demo.excalidraw

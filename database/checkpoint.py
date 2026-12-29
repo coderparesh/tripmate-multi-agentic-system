@@ -3,6 +3,7 @@
 import logging
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg.rows import dict_row
@@ -15,7 +16,7 @@ _checkpointer: PostgresSaver | None = None
 
 
 def get_database_url() -> str:
-    """Return DATABASE_URL with sslmode=require appended when missing."""
+    """Return DATABASE_URL, requiring SSL for remote hosts unless sslmode is set."""
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise ValueError(
@@ -23,7 +24,9 @@ def get_database_url() -> str:
             "Please add your PostgreSQL connection URL to .env"
         )
 
-    if "sslmode=" not in database_url:
+    # A default local PostgreSQL install has no SSL and would reject sslmode=require.
+    is_local = urlsplit(database_url).hostname in {"localhost", "127.0.0.1", "::1"}
+    if "sslmode=" not in database_url and not is_local:
         separator = "&" if "?" in database_url else "?"
         database_url = f"{database_url}{separator}sslmode=require"
 
