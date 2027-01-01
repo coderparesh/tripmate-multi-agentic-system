@@ -25,7 +25,25 @@
       </p>
     </section>
 
-    <section class="planner-card">
+    <section id="authSection" class="approval-section hidden">
+      <div class="approval-icon">🔒</div>
+      <div class="approval-content">
+        <span class="eyebrow">Your trips are private</span>
+        <h2>Log in to TripMate</h2>
+        <p>Create an account or log in to plan trips and see your own history.</p>
+        <form id="authForm" onsubmit="submitAuth(event)">
+          <input id="authEmail" class="auth-input" type="email" placeholder="Email" autocomplete="username" required />
+          <input id="authPassword" class="auth-input" type="password" placeholder="Password (10 or more characters)" autocomplete="current-password" required />
+          <p id="authError" class="auth-error hidden"></p>
+          <div class="approval-actions">
+            <button type="submit" class="approve-btn" value="login">Log In</button>
+            <button type="submit" class="secondary-btn" value="register">Create Account</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="plannerSection" class="planner-card hidden">
       <div class="card-header">
         <div>
           <h2>Where do you want to go?</h2>
@@ -37,6 +55,8 @@
           <button type="button" id="newChatBtn" class="secondary-btn" onclick="startNewConversation()">
             + New Trip
           </button>
+          <span id="accountEmail" class="muted-text"></span>
+          <button type="button" class="secondary-btn" onclick="logOut()">Log Out</button>
           <div class="status-pill">
             <span class="status-dot"></span>
             Online
@@ -80,11 +100,89 @@
         <span id="guardrailBadge" class="guardrail-badge">Guardrail passed</span>
       </div>
       <p id="supervisorReasoning" class="supervisor-reasoning"></p>
+      <p id="tripSummary" class="trip-summary hidden"></p>
       <div id="agentChips" class="agent-chips"></div>
       <div id="agentDetails" class="agent-details hidden"></div>
     </section>
 
-    <section id="historySection" class="history-section">
+    <section id="tripDataSection" class="workflow-section hidden">
+      <span class="eyebrow">Trip Data</span>
+      <h2>What was found, and where it came from</h2>
+      <div id="tripData"></div>
+    </section>
+
+    <section id="clarificationSection" class="approval-section hidden">
+      <div class="approval-icon">💬</div>
+      <div class="approval-content">
+        <span class="eyebrow">Trip Details Needed</span>
+        <h2>Tell us a little more</h2>
+        <p id="clarificationMessage"></p>
+        <div id="clarificationQuestions"></div>
+        <div class="approval-actions">
+          <button id="clarifyBtn" class="approve-btn" onclick="submitClarification(false)">
+            Continue Planning
+          </button>
+          <button id="skipClarifyBtn" class="secondary-btn" onclick="submitClarification(true)">
+            Continue Without These Details
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="searchSection" class="history-section hidden">
+      <span class="eyebrow">Search Tools</span>
+
+      <details class="search-panel">
+        <summary>✈️ Flight search</summary>
+        <form id="flightSearchForm" class="search-form">
+          <label>From<input name="origin" required placeholder="DEL or Delhi" /></label>
+          <label>To<input name="destination" required placeholder="NRT or Tokyo" /></label>
+          <label>Trip type
+            <select name="trip_type">
+              <option value="round_trip">Round trip</option>
+              <option value="one_way">One way</option>
+            </select>
+          </label>
+          <label>Departure<input name="departure_date" type="date" data-future required /></label>
+          <label>Return<input name="return_date" type="date" data-future /></label>
+          <button type="submit" class="approve-btn">Search Flights</button>
+        </form>
+        <div class="search-output" aria-live="polite"></div>
+      </details>
+
+      <details class="search-panel">
+        <summary>🛫 Flight status</summary>
+        <form id="flightStatusForm" class="search-form">
+          <label>Flight number<input name="flight_number" required placeholder="AI306" /></label>
+          <label>Date (optional)<input name="flight_date" type="date" /></label>
+          <button type="submit" class="approve-btn">Check Status</button>
+        </form>
+        <div class="search-output" aria-live="polite"></div>
+      </details>
+
+      <details class="search-panel">
+        <summary>🏨 Hotel search</summary>
+        <form id="hotelSearchForm" class="search-form">
+          <label>Destination<input name="destination" required placeholder="Tokyo" /></label>
+          <label>Check-in<input name="check_in" type="date" data-future /></label>
+          <label>Check-out<input name="check_out" type="date" data-future /></label>
+          <label>Guests<input name="guests" type="number" min="1" max="30" /></label>
+          <label>Rooms<input name="rooms" type="number" min="1" max="9" /></label>
+          <label>Max price per night<input name="max_price_per_night" type="number" min="1" /></label>
+          <label>Currency<input name="currency" maxlength="3" placeholder="INR" /></label>
+          <label>Preferences<input name="preferences" maxlength="200" placeholder="quiet, near a station" /></label>
+          <button type="submit" class="approve-btn">Search Hotels</button>
+        </form>
+        <div class="search-output" aria-live="polite"></div>
+      </details>
+
+      <details class="search-panel">
+        <summary>ℹ️ What the data labels mean</summary>
+        <ul id="sourceLegend" class="guide-list"></ul>
+      </details>
+    </section>
+
+    <section id="historySection" class="history-section hidden">
       <div class="history-header">
         <span class="eyebrow">Recent Sessions</span>
         <button type="button" class="secondary-btn small-btn" onclick="loadHistory()">Refresh</button>
@@ -109,6 +207,7 @@
       <div id="pdfContent" class="pdf-content">
         <h1 class="pdf-title">AI Travel Plan</h1>
         <div id="resultBox" class="result-box"></div>
+        <p id="dataAttribution" class="data-attribution hidden"></p>
       </div>
     </section>
 
@@ -154,5 +253,6 @@
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
   <script src="/static/script.js"></script>
+  <script src="/static/cards.js"></script>
 </body>
 </html>

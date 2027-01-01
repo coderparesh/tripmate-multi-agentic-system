@@ -53,8 +53,20 @@ def init_checkpointer() -> PostgresSaver:
     )
     _checkpointer = PostgresSaver(_pool)
     _checkpointer.setup()
+    # Imported here because the cache reads this module's pool.
+    from database.weather_cache import ensure_schema
+
+    ensure_schema(_pool)
+    from database import users
+
+    users.ensure_schema(_pool)
     logger.info("PostgreSQL checkpointer initialized.")
     return _checkpointer
+
+
+def get_pool() -> ConnectionPool | None:
+    """Return the shared connection pool, or None before initialization."""
+    return _pool
 
 
 def get_checkpointer() -> PostgresSaver:

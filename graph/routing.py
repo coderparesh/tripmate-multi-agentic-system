@@ -2,9 +2,11 @@
 
 import os
 
+from langgraph.graph import END
 from langgraph.types import Send
 
 from graph.state import TravelState
+from services.flight_status import detect_status_query
 
 MAX_REVISIONS: int = int(os.getenv("MAX_REVISIONS", "3"))
 
@@ -23,9 +25,15 @@ def route_from_guardrail(state: TravelState) -> str:
 
 
 def route_from_supervisor(state: TravelState) -> list[Send] | str:
-    """Fan out in parallel to selected independent specialists via Send API."""
+    """Ask for missing details first, otherwise fan out to the selected specialists.
+
+    Also used after the clarification step, so specialists start only once.
+    """
     if not state.get("guardrail_allowed", True):
         return "guardrail_blocked"
+
+    if state.get("clarification_required", False):
+        return "clarification"
 
     selected = state.get("selected_agents", [])
     parallel_targets = [
@@ -40,8 +48,14 @@ def route_from_supervisor(state: TravelState) -> list[Send] | str:
 
 
 def route_after_aggregation(state: TravelState) -> str:
-    """Route to budget_agent if selected, otherwise directly to itinerary_agent."""
+    """Route to budget_agent if selected, otherwise directly to itinerary_agent.
+
+    A question that is only about a flight's status ends here: it has its answer.
+    """
     selected = state.get("selected_agents", [])
+    query = detect_status_query(state.get("user_query", ""))
+    if query and query.status_only and selected == ["flight_agent"]:
+        return END
     if "budget_agent" in selected:
         return "budget_agent"
     return "itinerary_agent"

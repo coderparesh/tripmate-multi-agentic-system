@@ -29,7 +29,9 @@ class TravelState(TypedDict, total=False):
     trip_constraints: dict[str, Any]
     supervisor_reasoning: str
     clarification_required: bool
-    clarification_questions: list[str]
+    clarification_questions: list[dict[str, Any]]
+    clarification_rounds: int
+    clarification_answers: Annotated[list[dict[str, Any]], operator.add]
 
     # Parallel-safe specialist tracking & outputs
     agent_execution_status: Annotated[dict[str, str], merge_dicts]

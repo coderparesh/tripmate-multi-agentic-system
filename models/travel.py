@@ -41,20 +41,45 @@ AGENT_ORDER: list[str] = [
 ]
 
 
-class TripConstraints(BaseModel):
-    """Structured travel constraints extracted from the user request without fabrication."""
+class TripDetails(BaseModel):
+    """Core trip details, all of which can be given in a clarification answer."""
 
     origin: str | None = None
     destination: str | None = None
     departure_date: str | None = None
     return_date: str | None = None
+    # Approximate timing such as "March 2027", used when no exact date is known.
+    travel_period: str | None = None
     duration: str | None = None
     number_of_travelers: int | None = Field(default=None, ge=1)
     budget: str | None = None
     currency: str | None = None
+
+
+class TripConstraints(TripDetails):
+    """Structured travel constraints extracted from the user request without fabrication."""
+
     travel_style: str | None = None
     accommodation_preferences: str | None = None
     special_requirements: list[str] = Field(default_factory=list)
+
+    @field_validator("special_requirements", mode="before")
+    @classmethod
+    def null_means_no_requirements(cls, value: Any) -> Any:
+        """LLMs often send null instead of an empty list."""
+        return [] if value is None else value
+
+
+ClarificationField = Literal["destination", "dates", "origin", "travelers", "budget"]
+
+
+class ClarificationQuestion(BaseModel):
+    """One question asked before the specialist agents run."""
+
+    field: ClarificationField
+    question: str
+    required: bool = True
+    placeholder: str = ""
 
 
 class GuardrailDecision(BaseModel):

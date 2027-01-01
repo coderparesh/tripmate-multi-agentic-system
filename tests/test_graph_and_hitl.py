@@ -35,7 +35,6 @@ def test_parallel_execution_aggregation_and_hitl_revision_loop():
                 "agent_execution_status": {"supervisor": "completed"},
                 "llm_calls": 1,
             }),
-            patch("backend.aviation_mcp_call", side_effect=[{"airports": []}, {"airlines": []}]),
             patch("backend.weather_mcp_search", return_value={"temperature_c": 20, "timestamp": "2026-12-29T00:00:00Z"}),
             patch("backend.forecast_mcp_search", return_value={"forecast": []}),
             patch("backend.llm") as mock_llm,

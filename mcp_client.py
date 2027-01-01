@@ -1,17 +1,21 @@
 import asyncio
+import atexit
 import json
 import logging
 import os
 import re
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 import certifi
 from dotenv import load_dotenv
+from langchain_core.tools import ToolException
 from langchain_groq import ChatGroq
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
 
 logger = logging.getLogger(__name__)
 
@@ -49,18 +53,23 @@ class MCPPermanentError(RuntimeError):
 
 _PERMANENT_ERROR_PATTERN = re.compile(
     r"\b(?:401|403|404)\b|restricted|unauthori[sz]ed|invalid[ _](?:api|access)[ _]key"
-    r"|cannot be empty|is too long",
+    r"|cannot be empty|is too long|usage_limit|quota",
     re.IGNORECASE,
 )
 
 
+# Not used by this module, but never allowed into its error text either.
+_OTHER_SECRET_NAMES = ("DATABASE_URL", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY", "STAY_API_KEY")
+
+
 def redact_secrets(text: str) -> str:
-    """Remove API keys from text that may reach clients, checkpoints, logs, or prompts."""
+    """Remove secrets from text that may reach clients, checkpoints, logs, or prompts."""
     for secret in (
         TAVILY_API_KEY,
         AVIATION_STACK_API_KEY,
         OPENWEATHER_API_KEY,
         GROQ_API_KEY,
+        *(os.getenv(name) for name in _OTHER_SECRET_NAMES),
     ):
         if secret:
             text = text.replace(secret, "[REDACTED]")
@@ -110,14 +119,21 @@ def _require_env(name: str, value: str | None) -> str:
     return value
 
 
-def _subprocess_env(**updates: str | None) -> dict[str, str]:
+# Certificate paths are not secret and are needed for HTTPS.
+_SHARED_ENV_NAMES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE")
+
+
+def _subprocess_env(**required: str | None) -> dict[str, str]:
     """
-    Preserve the current Windows/Conda environment and add MCP API keys.
+    Return only the variables one MCP server needs.
+
+    Never copy os.environ here: it holds the database URL and every API key.
+    The MCP library adds the basic system variables (PATH, home, temp) itself.
     """
 
-    env = os.environ.copy()
+    env = {name: os.environ[name] for name in _SHARED_ENV_NAMES if name in os.environ}
 
-    for key, value in updates.items():
+    for key, value in required.items():
         if value:
             env[key] = value
 
@@ -145,9 +161,10 @@ client = MultiServerMCPClient(
     {
         "tavily": {
             "transport": "streamable_http",
-            "url": (
-                "https://mcp.tavily.com/mcp/"
-                f"?tavilyApiKey={TAVILY_API_KEY or ''}"
+            "url": "https://mcp.tavily.com/mcp/",
+            # Sent as a header because URLs are written to HTTP logs.
+            "headers": (
+                {"Authorization": f"Bearer {TAVILY_API_KEY}"} if TAVILY_API_KEY else {}
             ),
         },
 
@@ -175,6 +192,9 @@ client = MultiServerMCPClient(
 
             "env": _subprocess_env(
                 OPENWEATHER_API_KEY=OPENWEATHER_API_KEY,
+                # PostgreSQL is the weather cache. The long-running server must
+                # not add a second, in-memory one that would serve older data.
+                WEATHER_CACHE_TTL_SECONDS="0",
             ),
         },
     },
@@ -182,6 +202,170 @@ client = MultiServerMCPClient(
     # otherwise failed calls look like live data and are never retried.
     handle_tool_errors=False,
 )
+
+
+# =========================================================
+# Persistent MCP sessions
+# =========================================================
+
+# Servers kept running between calls. Others start a process per call.
+_PERSISTENT_SERVERS = frozenset({"weather"})
+
+
+class _Connection:
+    def __init__(self) -> None:
+        self.ready: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.stop = asyncio.Event()
+        self.in_flight = 0
+        self.retired = False
+
+
+class _PersistentSession:
+    """One long-lived MCP server process, shared by every request.
+
+    Agents call ``asyncio.run`` once per lookup, and a session only works on the
+    event loop that opened it, so the session lives on its own loop in a
+    background thread. A session that fails is retired and replaced; it is closed
+    once the calls still using it have finished.
+    """
+
+    def __init__(self, server_name: str) -> None:
+        self.server_name = server_name
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._connection: _Connection | None = None
+        self._owners: dict[asyncio.Task, _Connection] = {}
+
+    def _event_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                # Windows can only start subprocesses from a Proactor loop.
+                factory = asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.new_event_loop
+                self._loop = factory()
+                self._thread = threading.Thread(
+                    target=self._loop.run_forever, name=f"mcp-{self.server_name}", daemon=True
+                )
+                self._thread.start()
+            return self._loop
+
+    async def call(self, tool_name: str, tool_args: dict[str, Any]) -> Any:
+        future = asyncio.run_coroutine_threadsafe(
+            self._call(tool_name, tool_args), self._event_loop()
+        )
+        # Cancelling the wait (a timeout) also cancels the call on the session loop.
+        return await asyncio.wrap_future(future)
+
+    def warm_up(self) -> None:
+        """Start the server process in the background, without waiting for it."""
+        asyncio.run_coroutine_threadsafe(self._warm_up(), self._event_loop())
+
+    async def _warm_up(self) -> None:
+        try:
+            await asyncio.shield(self._open().ready)
+        except Exception as exc:
+            # Not fatal: the next lookup starts the server again.
+            logger.warning("MCP warm-up of '%s' failed: %s", self.server_name, type(exc).__name__)
+
+    def _open(self) -> _Connection:
+        """Return the live connection, starting one if needed. Session loop only."""
+        connection = self._connection
+        if connection is None or connection.retired:
+            connection = self._connection = _Connection()
+            owner = asyncio.create_task(self._own(connection))
+            self._owners[owner] = connection
+            owner.add_done_callback(self._owners.pop)
+        return connection
+
+    async def _call(self, tool_name: str, tool_args: dict[str, Any]) -> Any:
+        connection = self._open()
+        connection.in_flight += 1
+        try:
+            # Shielded so one caller's timeout does not cancel start-up for the others.
+            tools = await asyncio.shield(connection.ready)
+            tool = tools.get(tool_name)
+            if tool is None:
+                raise RuntimeError(
+                    f"MCP tool '{tool_name}' was not found on server '{self.server_name}'."
+                )
+            return await tool.ainvoke(tool_args)
+        except ToolException:
+            raise  # The tool reported an error; the session itself is fine.
+        except BaseException:
+            connection.retired = True
+            raise
+        finally:
+            connection.in_flight -= 1
+            if connection.retired and not connection.in_flight:
+                connection.stop.set()
+
+    async def _own(self, connection: _Connection) -> None:
+        """Open and close the session in one task, as the MCP library requires."""
+        try:
+            async with client.session(self.server_name) as session:
+                tools = await load_mcp_tools(session, handle_tool_errors=False)
+                connection.ready.set_result({tool.name: tool for tool in tools})
+                await connection.stop.wait()
+        except Exception as exc:
+            connection.retired = True
+            if not connection.ready.done():
+                connection.ready.set_exception(exc)
+            else:
+                logger.warning("MCP session '%s' closed: %s", self.server_name, type(exc).__name__)
+
+    async def _shutdown(self) -> None:
+        for connection in self._owners.values():
+            connection.retired = True
+            connection.stop.set()
+        if self._owners:
+            _, unfinished = await asyncio.wait(list(self._owners), timeout=5)
+            for owner in unfinished:
+                owner.cancel()
+
+    def close(self) -> None:
+        """Stop the server process and the background thread. Safe to call twice."""
+        with self._lock:
+            loop, thread = self._loop, self._thread
+            self._loop = self._thread = None
+        if loop is None:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self._shutdown(), loop).result(timeout=10)
+        except Exception as exc:
+            logger.warning("Closing MCP session '%s' failed: %s", self.server_name, type(exc).__name__)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            self._connection = None
+
+
+class _PersistentTool:
+    def __init__(self, session: _PersistentSession, name: str) -> None:
+        self.session, self.name = session, name
+
+    async def ainvoke(self, tool_args: dict[str, Any]) -> Any:
+        return await self.session.call(self.name, tool_args)
+
+
+_sessions = {name: _PersistentSession(name) for name in _PERSISTENT_SERVERS}
+
+
+def warm_up_mcp_sessions() -> None:
+    """Start persistent MCP servers early so the first request does not wait."""
+    for session in _sessions.values():
+        try:
+            session.warm_up()
+        except Exception as exc:
+            logger.warning("MCP warm-up could not start: %s", type(exc).__name__)
+
+
+def close_mcp_sessions() -> None:
+    """Stop persistent MCP server processes (application shutdown)."""
+    for session in _sessions.values():
+        session.close()
+
+
+atexit.register(close_mcp_sessions)
 
 
 async def _get_server_tool(
@@ -215,16 +399,21 @@ async def _get_server_tool(
             )
 
     elif server_name == "weather":
-        _require_env(
-            "OPENWEATHER_API_KEY",
-            OPENWEATHER_API_KEY,
-        )
+        # The Open-Meteo tools on this server need no key.
+        if tool_name in ("get_current_weather", "get_forecast"):
+            _require_env(
+                "OPENWEATHER_API_KEY",
+                OPENWEATHER_API_KEY,
+            )
 
         if not WEATHER_SERVER_PATH.is_file():
             raise FileNotFoundError(
                 f"Weather MCP server not found: "
                 f"{WEATHER_SERVER_PATH}"
             )
+
+    if server_name in _sessions:
+        return _PersistentTool(_sessions[server_name], tool_name)
 
     # Important: load only the requested MCP server.
     tools = await client.get_tools(
@@ -293,7 +482,7 @@ async def get_all_tools() -> None:
         except Exception as exc:
             print(
                 f"{server_name}: FAILED -> "
-                f"{type(exc).__name__}: {exc}"
+                f"{type(exc).__name__}: {redact_secrets(str(exc))}"
             )
 
 
@@ -423,6 +612,31 @@ async def forecast_mcp_search(city: str):
         "weather",
         "get_forecast",
         {"city": city},
+    )
+
+
+async def geocode_mcp_search(city: str):
+    return await _call_with_retry("weather", "geocode_city", {"city": city})
+
+
+async def daily_forecast_mcp_search(latitude: float, longitude: float):
+    return await _call_with_retry(
+        "weather",
+        "get_daily_forecast",
+        {"latitude": latitude, "longitude": longitude},
+    )
+
+
+async def climate_mcp_search(latitude: float, longitude: float, start_date: str, end_date: str):
+    return await _call_with_retry(
+        "weather",
+        "get_climate_estimate",
+        {
+            "latitude": latitude,
+            "longitude": longitude,
+            "start_date": start_date,
+            "end_date": end_date,
+        },
     )
 
 

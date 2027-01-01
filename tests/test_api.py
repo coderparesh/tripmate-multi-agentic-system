@@ -108,7 +108,6 @@ def test_agents_status_and_history_endpoints():
         p1,
         p2,
         p3,
-        patch("app.list_thread_history", return_value=[{"thread_id": "t1", "user_query": "Japan"}]),
     ):
         with TestClient(app.app) as client:
             r_status = client.get("/api/agents/status")
@@ -117,4 +116,4 @@ def test_agents_status_and_history_endpoints():
 
             r_hist = client.get("/api/history")
             assert r_hist.status_code == 200
-            assert len(r_hist.json()["history"]) == 1
+            assert r_hist.json()["history"] == []

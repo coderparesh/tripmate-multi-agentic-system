@@ -69,24 +69,23 @@ async def test_api_keys_are_redacted_from_mcp_errors():
 def test_weather_server_errors_do_not_contain_the_api_key():
     ws._WEATHER_CACHE.clear()
     error = requests.HTTPError("404 for url: https://x/?q=Nowhere&appid=sekret")
-    with patch.object(ws, "OPENWEATHER_API_KEY", "sekret"), patch.object(ws.requests, "get", side_effect=error):
+    with patch.object(ws, "OPENWEATHER_API_KEY", "sekret"), patch.object(ws.requests.Session, "get", side_effect=error):
         with pytest.raises(RuntimeError) as err:
             ws.get_current_weather("Nowhere")
     assert "sekret" not in str(err.value)
 
 
-def test_flight_agent_labels_guidance_as_non_live_when_directory_is_unavailable():
-    with (
-        patch("backend.aviation_mcp_call", side_effect=RuntimeError("restricted")),
-        patch("backend.llm") as llm,
-    ):
-        llm.invoke.return_value = AIMessage(content="General guidance")
+def test_flight_agent_labels_guidance_as_non_live_and_drops_invented_fares():
+    with patch("backend.llm") as llm:
+        llm.invoke.return_value = AIMessage(content="General guidance\nFare: about USD 420")
         out = backend.flight_agent({"user_query": "Fly Dhaka to Dubai"})
     result = out["agent_outputs"]["flight_agent"]
     assert out["agent_execution_status"]["flight_agent"] == "completed"
     assert result["search_status"] == "general_guidance"
+    assert result["data_label"] == "UNAVAILABLE"
     assert result["sources"] == []
-    assert len(out["errors"]) == 2
+    assert "420" not in out["flight_results"]
+    assert out["errors"] == []
 
 
 def test_weather_agent_survives_destination_extraction_failure():
